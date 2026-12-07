@@ -1,0 +1,1653 @@
+\documentclass[journal]{IEEEtran}
+\IEEEoverridecommandlockouts
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+\usepackage{cite}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{multirow}
+\usepackage{comment}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{hyperref}
+\usepackage{xcolor}
+
+\hypersetup{colorlinks=true,linkcolor=black,citecolor=black,urlcolor=black}
+
+\newcommand{\change}[1]{\textcolor{blue}{#1}}
+\newcommand{\prevchange}[1]{#1}
+
+\begin{document}
+
+\title{GW-Mamba: Graph WaveNet with Selective State Space Refinement and Physics-Inspired Features for Traffic Flow Prediction}
+
+\author{Piyush and Nisha Singh Chauhan%
+\thanks{Piyush is with the National Institute of Technology, Delhi, India-110036. e-mail: 241212014@nitdelhi.ac.in}%
+\thanks{Nisha Singh Chauhan is with the National Institute of Technology, Delhi, India-110036. e-mail: nishasingh@nitdelhi.ac.in}}
+\maketitle
+
+\begin{abstract}
+Traffic flow prediction is a core task in intelligent transportation systems, yet traffic sensor data exhibit complex spatial dependence, sensor-specific temporal patterns, and highly variable flow ranges across a road network. This paper proposes GW-Mamba, which combines the multi-scale, graph-based temporal modelling of Graph WaveNet with a lightweight Mamba Selective State Space refinement stage applied only after the convolutional backbone, so that the additional computational cost remains low. Two further modifications are introduced: per-node Z-score normalisation, which accounts for the different flow ranges across sensor nodes and a physics-inspired feature obtained from the first-order temporal difference of normalised traffic flow. Three graph supports -- two normalised physical supports derived from the symmetrised sensor-distance matrix, and a learned adaptive support -- are used to represent spatial dependence. On the PeMS03, PeMS04, PeMS07, and PeMS08 benchmarks, GW-Mamba is compared against seventeen baseline models. On PeMS08, it achieves an RMSE of 22.36 and a MAPE of 7.71\%, improving on the MD-GRTN baseline (22.62 and 8.47\%, respectively), and it reports the lowest MAPE among the compared published values on all four datasets and the lowest RMSE on PeMS04 and PeMS08 under the evaluation protocol of Section~\ref{subsec:metrics}. The ablation study shows that per-node normalisation has the largest effect on both MAPE and RMSE, while the physics-inspired feature, three-support graph convolution, and Mamba refinement provide additional improvements.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Traffic Flow Prediction, Graph WaveNet, Mamba, Selective State Space Model, Spatio-Temporal Forecasting, Physics-inspired Learning, Graph Neural Networks
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+\IEEEPARstart{T}{raffic} management systems require information about the condition of road networks several minutes in advance for applications such as signal timing, ramp metering, and incident response. An inaccurate prediction can result in improper signal control, increased fuel consumption, and delays in emergency response~\cite{vlahogianni2014short}. Modern freeway monitoring systems, such as the California PeMS, collect flow, occupancy, and speed measurements from a large number of sensors at regular time intervals~\cite{chen2001pems}. However, accurate traffic flow prediction remains difficult, \change{since} traffic conditions change with time, neighbouring sensors may exhibit very different flow patterns, and a disturbance at one location affects other parts of the road network depending on the underlying connectivity~\cite{guo2019deep}.
+
+Traditional statistical methods such as ARIMA generally model each sensor independently and therefore cannot effectively capture the relationships between different sensors~\cite{williams2003modeling}. Machine learning methods improved prediction performance, but they often required manually designed spatial features~\cite{zheng2020hybrid}. Graph Convolutional Networks (GCNs) were later introduced to model the spatial relationships between traffic sensors~\cite{yu2017spatio}. DCRNN~\cite{li2017diffusion} further considered the directed nature of road networks using bidirectional diffusion. Graph WaveNet (GWNet)~\cite{wugraph} improved this approach by learning an adaptive adjacency matrix directly from the traffic data and using dilated causal convolutions to capture temporal patterns over a larger time range. More recently, Transformer-based models~\cite{jiang2023pdformer,liu2023spatio} have been used to model long-range temporal dependencies using attention mechanisms. However, the computational and memory requirements of attention increase quadratically with sequence length, creating scalability constraints for large-scale traffic networks. The recently introduced Mamba Selective State Space Model (SSM)~\cite{mamba} provides an effective mechanism for modeling long sequences with linear computational complexity. Since its state transition depends on the input, Mamba selectively retains contextual information from previous time steps.
+
+Although these approaches have improved traffic flow prediction, some important issues still remain. This work focuses on the following three problems:
+
+\textbf{Problem 1 (RG1): MAPE variation due to global normalisation.}
+Most existing traffic prediction models use a common mean and standard deviation calculated from the complete training data. However, traffic flow can vary considerably between sensors in the same road network. For example, a highway sensor and a relatively low-flow sensor may have very different average flow values. Using a single global normalisation therefore does not account for these node-level differences. This can particularly affect relative-error measures such as MAPE, where errors at low-flow sensors can have a larger effect. The effect of per-node normalisation has received limited attention in existing traffic prediction models.
+
+\textbf{Problem 2 (RG2): Trade-off between temporal range and computational cost.}
+\change{Capturing a sufficiently large temporal receptive field is important for traffic flow prediction, since relevant patterns can extend over many historical time steps. Existing dilated-convolution approaches can reach a large receptive field at a relatively low computational cost, but their convolution filters are fixed once trained and cannot dynamically decide which historical time steps are more relevant for a given input. Recurrent and attention-based approaches can weight historical steps adaptively, but either scale poorly with sequence length or require a separately specified graph-based spatial module to represent sensor-to-sensor dependence. Consequently, existing traffic flow prediction methods have not fully reconciled a large, input-adaptive temporal context with an explicit, low-cost representation of spatial structure.}
+
+\textbf{Problem 3 (RG3): Sensitivity to sudden changes in traffic flow.}
+Traffic flow can change rapidly \change{owing to} incidents, road closures, congestion, or other unexpected events. Models trained mainly on historical traffic patterns may have difficulty representing such sudden changes. Physics-informed traffic prediction methods have shown that information derived from traffic conservation relationships can provide additional information to the prediction model~\cite{pistaeformer}. However, such physics-informed features have not been extensively studied together with a GWNet-based backbone.
+
+To address these problems, \change{\textbf{GW-Mamba} is proposed, combining} Graph WaveNet based spatial-temporal modelling with a lightweight Mamba refinement stage. The main contributions of this work are as follows:
+
+\begin{itemize}
+    \item For RG1, \change{a separate mean and standard deviation is applied} to each sensor node using only the training data. This allows the normalisation process to account for the different flow ranges of individual sensors, preventing low-volume nodes from suffering artificial metric distortion.
+
+    \item For RG2, \change{eight GWNet-style Wave Blocks are used}, with dilation rates $[1, 2, 4, 8, 1, 2, 4, 8]$. The resulting representation is then passed through a Mamba Refinement Block, which selectively processes temporal features before the final prediction layer with linear computational complexity.
+
+    \item For RG3, \change{the discrete temporal difference of the normalised flow $\Delta Q_{t,n}$ is calculated} and added as an additional input channel. This requires only one subtraction operation for each time step and sensor, providing explicit information regarding the rate of change in traffic flow.
+
+    \item \change{Three graph supports are used}, namely two normalised physical adjacency supports derived from the symmetrised sensor distance information together with a learned adaptive support. The adaptive support \change{allows the model to learn} additional latent relationships between sensors directly from the traffic data.
+
+    \item \change{GW-Mamba is evaluated} on PeMS03, PeMS04, PeMS07, and PeMS08 against seventeen existing baseline models, achieving superior forecasting accuracy under the evaluation protocol of Section~\ref{subsec:metrics}.
+\end{itemize}
+
+The remainder of this paper is organised as follows. Section~II presents the related work. Section~III defines the traffic flow prediction problem. Section~IV describes the proposed GW-Mamba architecture. Section~V presents the experimental results, complexity analysis, and ablation study. Finally, Section~VI concludes the paper and discusses possible future directions.
+
+\section{Related Work}
+
+Traffic flow prediction has been studied using statistical models, machine learning methods, and, more recently, deep learning architectures. With the availability of large-scale sensor networks, recent studies have mainly focused on learning both the spatial relationships between sensors and the temporal variations in traffic flow. Table~\ref{tab:related} summarises representative methods and situates GW-Mamba relative to them.
+
+Traditional statistical methods such as ARIMA and its variants have been widely used for traffic flow prediction~\cite{williams2003modeling}. These methods can provide reasonable results for individual sensors, but their performance becomes limited when the interactions between multiple sensors need to be considered~\cite{guo2019deep}. Machine learning methods such as support vector regression and gradient boosting can model non-linear relationships more effectively~\cite{zheng2020hybrid}. However, these approaches generally depend on manually selected features and do not directly model the spatial dependencies between different road segments. As a result, they are less suitable for large road networks in which traffic conditions at one location can influence other locations.
+
+The use of deep neural networks improved the ability of traffic prediction models to learn temporal patterns directly from historical observations. DNN-BTF~\cite{wu2018hybrid} introduced an attention gate to assign different importance to historical time steps. Tian \textit{et al.}~\cite{tian2018lstm} used LSTM with multi-scale smoothing to improve prediction when traffic observations are missing. Hybrid CNN-LSTM models~\cite{ali2019hybrid} combined convolutional layers with recurrent networks to extract spatial and temporal features. However, CNN-based methods generally assume a regular spatial arrangement of the input, whereas traffic sensors are usually located on an irregular road network. Chauhan \textit{et al.}~\cite{chauhan2024confined} further combined Bi-LSTM and Bi-GRU with confined attention to model traffic patterns at multiple time scales. Graph neural networks provide a more suitable way to represent the irregular structure of road networks by treating sensors as graph nodes and their relationships as graph edges. STGCN~\cite{yu2017spatio} combined Chebyshev graph convolution with gated temporal convolution to learn spatial and temporal traffic features. DCRNN~\cite{li2017diffusion} modelled traffic propagation as a diffusion process over the road graph and used an encoder-decoder structure with scheduled sampling. Graph WaveNet (GWNet)~\cite{wugraph} further improved graph-based prediction by learning an adaptive adjacency matrix from the traffic data and using dilated causal convolutions to capture temporal patterns over different time ranges. AGCRN~\cite{bai2020adaptive} introduced node-specific parameter learning so that different sensors learn different representations. Several recent studies have extended these ideas in different directions. MegaCRN~\cite{jiang2023spatio} used meta-graph learning and a node-level memory bank to model changing spatial relationships. STPGNN~\cite{kong2024spatio} focused on identifying important or pivotal nodes in the traffic graph. TRL-DAG~\cite{chen2025temporal} combined graph convolution with temporal representation learning and adversarial training. These studies highlight the importance of learning spatial relationships rather than relying only on a fixed road topology.
+
+Transformer-based models use self-attention to capture relationships between different positions in the input sequence. PDFormer~\cite{jiang2023pdformer} considered the propagation delay between upstream and downstream sensors using masked attention. STAEformer~\cite{liu2023spatio} showed that appropriate spatio-temporal embeddings provide strong prediction performance even with a relatively simple Transformer architecture. STLTEformer~\cite{stltEformer} used temporal information at 5, 15, and 30 minute intervals together with spatial embeddings to represent traffic patterns at different time scales. Although Transformer models are effective at modelling long-range dependencies, the self-attention operation requires increasing computational and memory resources as the sequence length grows. Therefore, there is still a need for models that can capture long-range temporal information with lower computational requirements.
+
+Another direction is to incorporate information from traffic flow theory alongside the data-driven features. PI-STAEformer~\cite{pistaeformer} converted the Lighthill--Whitham--Richards (LWR) traffic continuity relationship into discrete difference features and used them as additional inputs to the prediction model, providing information about the change in traffic flow that may not be fully captured from the raw traffic measurements alone. MD-GRTN~\cite{mdgrtn} followed a different approach and introduced a diffusion-based denoising stage before the spatio-temporal Transformer. On PeMS08, MD-GRTN reports an MAE of 13.114, RMSE of 22.623, and MAPE of 8.471\%; the additional denoising stage, however, also increases the computational requirements of the overall training process. Selective State Space Models have recently been explored as an alternative to recurrent and attention-based sequence modelling. Mamba~\cite{mamba} uses a selective state space formulation in which the state transition depends on the input, allowing the model to selectively retain information from previous time steps while processing long sequences with linear computational complexity. MCST-Mamba~\cite{mcstmamba} extended Mamba-based modelling to traffic prediction by applying the state space model across temporal and spatial dimensions. DSTGA-Mamba~\cite{dstgamamba} combined wavelet-based trend/event disentanglement, spectral graph attention, and a selective state-space module for traffic forecasting. These results indicate that selective state space models can provide an efficient alternative to attention-based methods for modelling long temporal dependencies.
+
+\subsection*{Position of GW-Mamba}
+
+The proposed GW-Mamba builds on the complementary strengths of Graph WaveNet and Mamba. GWNet provides a graph-based spatial representation together with dilated temporal convolutions for capturing traffic patterns at different time scales. Rather than replacing this backbone entirely, GW-Mamba uses Mamba as a refinement stage after the Wave Blocks so that the extracted temporal representation can be further processed using selective state space modelling.
+
+In addition, GW-Mamba introduces per-node normalisation to account for the different flow ranges of individual sensors and incorporates a physics-inspired temporal flow difference as an additional input feature. The spatial module uses two normalised physical graph supports together with a learned adaptive support (Section~\ref{subsec:waveblock}) to represent both the road distance structure and the relationships learned from the traffic data. Table~\ref{tab:related} situates GW-Mamba relative to the methods discussed above.
+
+\begin{table*}[!t]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{1.0}
+\setlength{\tabcolsep}{3pt}
+
+\caption{
+Comparative summary of representative traffic flow prediction methods and GW-Mamba's position relative to them.
+}
+\label{tab:related}
+
+\begin{tabular}{
+    p{0.12\linewidth}
+    p{0.05\linewidth}
+    p{0.68\linewidth}
+    p{0.11\linewidth}
+}
+\toprule
+\textbf{Ref.} & \textbf{Yr.} &
+\textbf{Key Contribution} & \textbf{Arch.} \\
+\midrule
+
+Williams \& Hoel~\cite{williams2003modeling}
+& 2003
+& Seasonal ARIMA for traffic-flow forecasting.
+& Statistical / ARIMA \\
+
+Wu \textit{et al.}~\cite{wu2018hybrid}
+& 2018
+& Attention gate over historical steps (DNN-BTF).
+& DNN + Attn. \\
+
+Tian \textit{et al.}~\cite{tian2018lstm}
+& 2018
+& Multi-scale LSTM with smoothing for missing data.
+& LSTM \\
+
+Yu \textit{et al.}~\cite{yu2017spatio}
+& 2019
+& STGCN: Chebyshev graph conv.\ + gated TCN.
+& GNN + TCN \\
+
+Li \textit{et al.}~\cite{li2017diffusion}
+& 2018
+& DCRNN: bidirectional diffusion, encoder--decoder.
+& GNN + RNN \\
+
+Wu \textit{et al.}~\cite{wugraph}
+& 2019
+& Graph WaveNet: learned adaptive adjacency + dilated causal conv.
+& GNN + TCN \\
+
+Bai \textit{et al.}~\cite{bai2020adaptive}
+& 2020
+& AGCRN: node-specific parameter learning.
+& GNN + RNN \\
+
+Wu \textit{et al.}~\cite{wu2020connecting}
+& 2020
+& MTGNN: mix-hop propagation + dilated inception layers.
+& GNN \\
+
+Ali \textit{et al.}~\cite{ali2022exploiting}
+& 2022
+& GCN-DHSTNet: GCN+CNN+LSTM for citywide crowd flow.
+& CNN+LSTM+GCN \\
+
+Jin \textit{et al.}~\cite{jin2022automated}
+& 2022
+& Auto-DSTSGN: automated graph structure search.
+& GNN \\
+
+Li \textit{et al.}~\cite{li2022automated}
+& 2022
+& AutoSTS: NAS for spatio-temporal feature extraction.
+& GNN + CNN \\
+
+Jiang \textit{et al.}~\cite{jiang2023spatio}
+& 2023
+& MegaCRN: meta-graph learning + node memory bank.
+& GNN \\
+
+Kong \textit{et al.}~\cite{kong2024spatio}
+& 2024
+& STPGNN: pivotal-node identification + parallel conv.
+& GNN \\
+
+Chen \textit{et al.}~\cite{chen2025temporal}
+& 2025
+& TRL-DAG: adversarial graph conv.\ + temporal repr.\ learning.
+& GCN \\
+
+Jiang \textit{et al.}~\cite{jiang2023pdformer}
+& 2023
+& PDFormer: propagation-delay-aware masked attention.
+& Transformer \\
+
+Liu \textit{et al.}~\cite{liu2023spatio}
+& 2023
+& STAEformer: spatio-temporal adaptive embeddings.
+& Transformer \\
+
+Chauhan \textit{et al.}~\cite{stltEformer}
+& 2025
+& STLTEformer: multi-interval temporal + spatial embeddings.
+& Transformer \\
+
+Bao \textit{et al.}~\cite{mdgrtn}
+& 2024
+& MD-GRTN: diffusion-based denoising before a spatio-temporal Transformer.
+& Diffusion + ST-Trans. \\
+
+Li \textit{et al.}~\cite{pistaeformer}
+& 2025
+& PI-STAEformer: LWR continuity as discrete feature channels.
+& Transformer + Physics \\
+
+Gu \& Dao~\cite{mamba}
+& 2024
+& Mamba: input-dependent selective state-space model.
+& SSM \\
+
+Hamad \textit{et al.}~\cite{mcstmamba}
+& 2025
+& MCST-Mamba: Mamba across channels and sensor nodes.
+& SSM (Multivar.) \\
+
+Chen \& Wu~\cite{dstgamamba}
+& 2026
+& DSTGA-Mamba: wavelet trend/event disentanglement + spectral graph attention + Mamba.
+& GNN + SSM \\
+
+\textbf{GW-Mamba \change{(Proposed)}}
+& \textbf{--}
+&
+\textbf{GWNet backbone + Mamba refinement; per-node Z-score normalisation; first-order flow difference as a physics-inspired feature; two normalised physical supports + learned adaptive support; 8 dilated Wave Blocks $\rightarrow$ Mamba refinement.}
+&
+\textbf{GNN+TCN+SSM+Physics} \\
+
+\bottomrule
+\end{tabular}
+\end{table*}
+
+
+\section{Problem Definition}
+
+A traffic sensor network can be represented as a graph in which each sensor is considered as a node and the road connections between sensors are represented as edges. Let the traffic sensor network be defined as
+\begin{equation}
+\label{eq:graph_def}
+    \mathcal{G} = (\mathcal{V},\mathcal{E},\mathbf{A}),
+\end{equation}
+where $\mathcal{V} = \{v_1,v_2,\ldots,v_N\}$ denotes the set of $N$ sensor nodes, $\mathcal{E}$ denotes the set of connections between the sensor nodes, and $\mathbf{A} \in \mathbb{R}^{N\times N}$ is the adjacency matrix representing the strength of the connections between the nodes. Here, $v_i$ represents the $i$-th traffic sensor, where $i \in \{1,2,\ldots,N\}$.
+
+The proposed model uses two normalised physical adjacency supports constructed from the available road-distance information, together with a learned adaptive adjacency matrix (Section~\ref{subsec:waveblock}).
+
+At each time step $t$, every sensor node $v_i$ gives $F$ traffic-related features. The observation at time $t$ can be represented by
+\begin{equation}
+\label{eq:obs_t}
+    \mathbf{X}_t \in \mathbb{R}^{N\times F},
+\end{equation}
+where $N$ is the number of sensor nodes and $F$ is the number of input features. The complete historical input sequence containing $T_{\mathrm{in}}$ time steps is represented as
+\begin{equation}
+\label{eq:input_seq}
+    \mathbf{X}
+    =
+    \left[
+    \mathbf{X}_1,\mathbf{X}_2,\ldots,
+    \mathbf{X}_{T_{\mathrm{in}}}
+    \right]
+    \in
+    \mathbb{R}^{T_{\mathrm{in}}\times N\times F}.
+\end{equation}
+
+For the basic traffic flow formulation, the flow measurement is considered as the primary input feature. Additional traffic variables such as occupancy and speed are included during preprocessing as described in Section~\ref{subsec:preproc}.
+
+The objective of traffic flow prediction is to use the historical observations $\mathbf{X}$ in Eq.~\eqref{eq:input_seq} to predict the traffic conditions for the next $T_{\mathrm{out}}$ time steps. Let the ground-truth future observations be represented by
+\begin{equation}
+\label{eq:ground_truth}
+    \mathbf{Y}
+    \in
+    \mathbb{R}^{T_{\mathrm{out}}\times N\times C_y},
+\end{equation}
+where $C_y$ denotes the number of output variables. Let $\widehat{\mathbf{Y}}$ denote the corresponding predictions generated by the model:
+\begin{equation}
+\label{eq:model_pred}
+    \widehat{\mathbf{Y}}
+    =
+    f_{\theta}(\mathbf{X}),
+\end{equation}
+where $f_{\theta}$ represents the proposed GW-Mamba model and $\theta$ denotes its trainable parameters.
+
+The model parameters are learned by minimising a loss function between the predicted values in Eq.~\eqref{eq:model_pred} and the corresponding ground-truth values in Eq.~\eqref{eq:ground_truth}:
+\begin{equation}
+\label{eq:loss_argmin}
+    \theta^{*}
+    =
+    \underset{\theta}{\operatorname{argmin}}\;
+    \mathcal{L}
+    \left(
+        \mathbf{Y},
+        \widehat{\mathbf{Y}}
+    \right),
+\end{equation}
+where $\theta^{*}$ represents the optimal model parameters and $\mathcal{L}$ denotes the training loss function, described in Section~\ref{subsec:output}.
+
+In this work, the main prediction target is traffic flow at all $N$ sensor nodes for the next $T_{\mathrm{out}}$ time steps. Therefore, when a single traffic-flow variable is predicted, the output can be represented as
+\begin{equation}
+\label{eq:single_var_output}
+    \mathbf{Y},\widehat{\mathbf{Y}}
+    \in
+    \mathbb{R}^{T_{\mathrm{out}}\times N}.
+\end{equation}
+
+The complete traffic prediction problem can therefore be expressed as
+\begin{equation}
+\label{eq:full_problem}
+    \widehat{\mathbf{Y}}
+    =
+    f_{\theta}
+    \left(
+        \mathbf{X}_{1:T_{\mathrm{in}}},
+        \mathcal{G}
+    \right),
+\end{equation}
+where the model uses both the historical traffic observations from Eq.~\eqref{eq:input_seq} and the spatial structure of the sensor network in Eq.~\eqref{eq:graph_def} to generate future traffic flow predictions.
+
+\section{Methodology}
+
+The proposed GW-Mamba model consists of six main processing stages, as shown in Fig.~\ref{components} and Fig.~\ref{fig:flowchart}: (1) input, (2) feature preparation (per-node normalisation and physics-inspired difference extraction), (3) input projection with node and temporal embeddings, (4) the GWNet Wave-Block backbone, (5) Mamba selective-state-space refinement, and (6) the prediction head. The fourth stage consists of eight Wave Blocks for spatial and temporal feature extraction. The fifth stage uses a Mamba Refinement Block to further process the temporal representation. Finally, an MLP output head generates the traffic flow prediction for the next 12 time steps.
+
+\begin{figure*}[!t]
+    \centering
+    \includegraphics[width=0.98\textwidth]{Fig 1 - Architecture.drawio (1).png}
+    \caption{End-to-end architecture of GW-Mamba. Historical traffic data are per-node normalised and augmented with a physics-inspired temporal-difference feature, followed by input projection with node and temporal embeddings, eight GWNet Wave Blocks, Mamba refinement, last-four-step mean pooling, and the prediction head.}
+    \label{components}
+\end{figure*}
+
+
+\subsection{Data Preprocessing}
+\label{subsec:preproc}
+
+The input feature configuration depends on the dataset. For datasets providing only traffic flow measurements (PeMS03 and PeMS07), the original input contains $F=1$ feature channel. For datasets providing traffic flow, lane occupancy, and average speed (PeMS04 and PeMS08), the original input contains $F=3$ feature channels. In all cases, the flow channel is used to calculate an additional physics-inspired feature. The data are divided chronologically into 70\% training, 10\% validation, and 20\% testing sets, to avoid using future observations during training.
+
+\subsubsection{Per-Node Z-Score Normalisation}
+
+Traffic sensors in the same road network can have considerably different traffic flow ranges (e.g.\ a freeway mainline sensor versus an on-ramp sensor). A single global mean and standard deviation for all sensors does not account for these node-level differences.
+
+\change{Separate normalisation statistics are calculated} for each sensor node and each input feature using training observations only. For an observation $x_{t,n,f}$ at time $t$, node $n$, and feature $f$, the normalised value is calculated as
+
+\begin{equation}
+\label{eq:pernodenorm}
+    \widetilde{x}_{t,n,f}
+    =
+    \frac{x_{t,n,f}-\mu_{n,f}}
+    {\sigma_{n,f}+\epsilon},
+    \qquad
+    \epsilon=10^{-8},
+\end{equation}
+
+where $\mu_{n,f}$ and $\sigma_{n,f}$ denote the mean and standard deviation of feature $f$ at sensor node $n$.
+
+Per-node normalisation allows each sensor to be represented according to its own traffic range, which simplifies node-level distribution alignment and is particularly useful for relative error measures such as MAPE, where low-flow sensors can otherwise have a disproportionate effect on the final error.
+
+
+\subsubsection{Physics-Inspired Flow Difference}
+
+Traffic flow on a road segment is commonly described by the vehicle conservation principle underlying the traffic continuity (LWR) relationship~\cite{lighthill1955,richards1956}. Motivated by the use of traffic-flow dynamics in PI-STAEformer~\cite{pistaeformer}, \change{the continuity equation itself is not discretised}; instead, a simple first-order temporal difference of the normalised flow is used as an additional, physics-inspired feature.
+
+Let channel $f=0$ represent the normalised traffic flow from Eq.~\eqref{eq:pernodenorm}. The flow difference for sensor node $n$ at time $t$ is calculated as
+
+\begin{equation}
+\label{eq:physicsfeature}
+    \Delta Q_{t,n}
+    =
+    \widetilde{x}_{t,n,0}
+    -
+    \widetilde{x}_{t-1,n,0}.
+\end{equation}
+
+$\Delta Q_{t,n}$ in Eq.~\eqref{eq:physicsfeature} represents the change in traffic flow between two consecutive time steps: values near zero indicate stable flow, while large positive or negative values indicate rapid changes, e.g.\ during incidents or peak periods. The difference requires only one subtraction per time step and sensor (with $\Delta Q_{1,n}=0$ at the first step of each data split), so it does not introduce a separate neural network module. After adding it, the input tensor is
+
+\begin{equation}
+\label{eq:tensor_x}
+    \mathbf{X}
+    \in
+    \mathbb{R}^{B\times T_{\mathrm{in}}\times N\times(F+1)},
+\end{equation}
+
+where $B$ is the batch size and $F=1$ for PeMS03/PeMS07, $F=3$ for PeMS04/PeMS08.
+
+
+\subsection{Input Projection and Temporal Embeddings}
+\label{subsec:embedding}
+
+The preprocessed input $\mathbf{X}$ in Eq.~\eqref{eq:tensor_x} contains $F+1$ channels. A $1\times1$ convolution (linear projection applied independently at each node and time step) maps these features to the model dimension $d_{\mathrm{model}}$, and a learned per-node identity embedding is added. The result is combined with a projected pair of temporal embeddings: Time-of-Day (ToD) and Day-of-Week (DoW).
+
+\subsubsection{Time-of-Day Embedding}
+
+To capture time-of-day effects explicitly, a learned embedding is used:
+
+\begin{equation}
+\label{eq:tod_emb}
+    \mathbf{E}_{\mathrm{tod}}
+    \in
+    \mathbb{R}^{288\times d_t},
+\end{equation}
+
+where 288 is the number of five-minute intervals per day and $d_t$ is the temporal embedding dimension.
+
+\subsubsection{Day-of-Week Embedding}
+
+Traffic patterns also vary over a weekly cycle, represented by a weekly positional embedding
+
+\begin{equation}
+\label{eq:dow_emb}
+    \mathbf{E}_{\mathrm{dow}}
+    \in
+    \mathbb{R}^{7\times d_t},
+\end{equation}
+
+where the seven rows in Eq.~\eqref{eq:dow_emb} correspond to a position in a 7-day cycle computed from the running time-step index of each dataset (the day index $\lfloor \text{index}/288\rfloor$ modulo 7, with the time-of-day index being index modulo 288), representing a repeating weekly pattern.
+
+The projected input representation is combined with the node identity embedding $\mathbf{E}_{\mathrm{node}}$ and the two temporal embeddings from Eq.~\eqref{eq:tod_emb} and Eq.~\eqref{eq:dow_emb} as
+
+\begin{equation}
+\label{eq:h0_combine}
+    \mathbf{H}^{0}
+    =
+    W_{\mathrm{in}}\mathbf{X}
+    +
+    \mathbf{E}_{\mathrm{node}}
+    +
+    W_t\left(\left[\mathbf{E}_{\mathrm{tod}}[\mathrm{tod}]\;\middle\|\;\mathbf{E}_{\mathrm{dow}}[\mathrm{dow}]\right]\right),
+\end{equation}
+
+where $W_{\mathrm{in}}$ is the input projection matrix, $\mathbf{E}_{\mathrm{node}}\in\mathbb{R}^{d_{\mathrm{model}}\times N}$ is a learned per-node identity embedding broadcast over time, $\|$ is concatenation along the feature dimension, and $W_t$ projects the concatenated $2d_t$-dim.\ temporal embedding back to $d_{\mathrm{model}}$, with $\mathrm{tod}$ and $\mathrm{dow}$ the time-of-day and weekly-position indices.
+
+
+\subsection{Wave Blocks}
+\label{subsec:waveblock}
+
+The projected representation $\mathbf{H}^{0}$ from Eq.~\eqref{eq:h0_combine} passes through eight Wave Blocks. Each block contains a gated dilated temporal convolution followed by multi-support graph convolution (Fig.~\ref{fig:waveblock}), with the dilation pattern repeated over four levels.
+
+\begin{figure*}[!t]
+    \centering
+    \includegraphics[width=0.82\textwidth]{Fig 2 - Wave Block.drawio (1).png}
+    \caption{Structure of a Wave Block. Gated dilated temporal convolution is followed by multi-support graph convolution; batch normalization is applied before the residual and skip projections.}
+    \label{fig:waveblock}
+\end{figure*}
+
+\subsubsection{Gated Dilated Temporal Convolution}
+
+For the $l$-th Wave Block, the dilation factor is
+\begin{equation}
+\label{eq:dilation}
+    d_l
+    =
+    2^{((l-1)\bmod 4)},
+    \qquad l=1,\ldots,8,
+\end{equation}
+giving the dilation sequence $[1,2,4,8,1,2,4,8]$.
+The temporal convolution kernel size $k$ is a further hyperparameter (Table~\ref{hyp1}). With eight blocks and kernel size $k$, the theoretical receptive field of the padded convolutional stack is
+\begin{equation}
+\label{eq:receptive}
+    R = 1 + (k-1)\sum_{l=1}^{8}d_l = 1+30(k-1)
+\end{equation}
+time steps: $R=31$ (155 min) for $k=2$ (PeMS03/04/07), and $R=91$ (455 min) for $k=4$ (PeMS08). This characterises the padded stack's reach, not the observed history: the actual input window $T_{\mathrm{in}}$ (12 or 18 steps, Table~\ref{hyp1}) is shorter than $R$ in every configuration.
+
+The gated convolution output is
+\begin{equation}
+\label{eq:gated}
+    \mathbf{Z}^{l}
+    =
+    \tanh
+    \left(
+        W_f^{l} *_{d_l} \mathbf{H}^{l}
+    \right)
+    \odot
+    \sigma
+    \left(
+        W_g^{l} *_{d_l} \mathbf{H}^{l}
+    \right),
+\end{equation}
+where $*_{d_l}$ is a causal convolution with kernel size $k$ and dilation $d_l$ from Eq.~\eqref{eq:dilation}, $\sigma$ is the sigmoid, and $\odot$ is element-wise multiplication.
+
+
+\subsubsection{Multi-Support Graph Convolution}
+
+Each Wave Block uses three graph supports:
+\begin{equation}
+\label{eq:supports_set}
+    \mathcal{S}
+    =
+    \left\{
+        \mathbf{A}_{\mathrm{fwd}},
+        \mathbf{A}_{\mathrm{bwd}},
+        \mathbf{A}_{\mathrm{adp}}
+    \right\},
+\end{equation}
+where $\mathbf{A}_{\mathrm{fwd}}$ and $\mathbf{A}_{\mathrm{bwd}}$ are two row-normalised supports derived from the same underlying sensor-distance matrix, and $\mathbf{A}_{\mathrm{adp}}$ is a learned adaptive adjacency matrix.
+
+The underlying distance matrix is built from the road-network CSV and is explicitly symmetrised before normalisation (an edge cost for pair $(i,j)$ is written into both $(i,j)$ and $(j,i)$). The symmetrised cost $d_{ij}$ is then mapped element-wise to $\exp(-d_{ij}^{2}/\sigma_d^{2})$ ($\sigma_d$: standard deviation of the non-zero costs; zero diagonal) before row-normalisation. Since this map is applied to every entry, unconnected pairs ($d_{ij}=0$) receive weight 1, so the resulting supports are dense rather than sparse road-connectivity graphs. $\mathbf{A}_{\mathrm{fwd}}$ row-normalises this symmetric matrix, and $\mathbf{A}_{\mathrm{bwd}}$ row-normalises its transpose; since the underlying matrix is symmetric, its transpose equals itself and the two supports are numerically identical here.
+
+The adaptive adjacency matrix is learned from trainable node embeddings:
+\begin{equation}
+\label{eq:aadp}
+    \mathbf{A}_{\mathrm{adp}}
+    =
+    \operatorname{SoftMax}
+    \left(
+        \operatorname{ReLU}
+        \left(
+            \mathbf{E}_1\mathbf{E}_2^{\top}
+        \right)
+    \right),
+\end{equation}
+where $\mathbf{E}_1,\mathbf{E}_2$ are learnable node embedding matrices in Eq.~\eqref{eq:aadp}, letting the model learn relationships not fully captured by the physical road structure.
+
+For each support in $\mathcal{S}$ (Eq.~\eqref{eq:supports_set}), $K$-hop neighbourhood information is aggregated:
+\begin{equation}
+\label{eq:threesupportuse}
+    \mathbf{H}^{l}_{\mathrm{spat}}
+    =
+    \operatorname{MLP}
+    \left(
+        \left[
+        \mathbf{Z}^{l}
+        \;\middle|\;
+        \bigoplus_{\mathbf{A}\in\mathcal{S}}
+        \bigoplus_{k=1}^{K}
+        \mathbf{A}^{k}\mathbf{Z}^{l}
+        \right]
+    \right),
+\end{equation}
+where $\bigoplus$ is concatenation along the feature dimension and $K=2$ for each support.
+
+\begin{figure*}[!t]
+    \centering
+    \includegraphics[width=0.92\textwidth]{Fig 3 - Graph Supports.drawio (1).png}
+    \caption{Graph construction and multi-support representation. The two physical supports are derived from the same symmetrised distance basis and are numerically identical in the present implementation, while the adaptive support is learned from node embeddings. The three supports provide parallel two-hop aggregations before concatenation and the MLP.}
+    \label{fig:gcn}
+\end{figure*}
+
+\subsubsection{Residual and Skip Connections}
+
+Batch normalisation follows the graph convolution; a residual $1{\times}1$ projection and a skip projection are applied to its output. Each Wave Block also produces a skip representation passed towards the Mamba Refinement Block:
+\begin{equation}
+\label{eq:res_skip_block}
+\begin{aligned}
+    \bar{\mathbf{H}}^{l}
+    &=\operatorname{BN}\!\left(\mathbf{H}^{l}_{\mathrm{spat}}\right),\qquad
+    \mathbf{H}^{l+1}=W_{\mathrm{res}}^{l}\bar{\mathbf{H}}^{l}+\mathbf{H}^{l},\\
+    \mathbf{S}^{l}
+    &=
+    W_{\mathrm{skip}}^{l}\bar{\mathbf{H}}^{l},
+\end{aligned}
+\end{equation}
+accumulated as
+\begin{equation}
+\label{eq:accum_s}
+    \mathbf{S}
+    =
+    \sum_{l=1}^{L}\mathbf{S}^{l},
+    \qquad L=8.
+\end{equation}
+After a ReLU non-linearity, $\mathbf{S}$ from Eq.~\eqref{eq:accum_s} is provided to the Mamba Refinement Block.
+
+
+\subsection{Mamba Refinement Block}
+\label{subsec:mamba}
+
+After the Wave Blocks, the accumulated skip representation $\mathbf{S}$ in Eq.~\eqref{eq:accum_s} contains temporal information from the complete input sequence. A lightweight selective state-space refinement block inspired by Mamba processes this representation further.
+
+The skip tensor $\mathbf{S}\in\mathbb{R}^{B\times T_{\mathrm{in}}\times N\times d_{\mathrm{skip}}}$ is reshaped to $\mathbb{R}^{(BN)\times T_{\mathrm{in}}\times d_{\mathrm{skip}}}$ so that each sensor node's temporal sequence is processed independently.
+
+As implemented, the block first applies layer normalisation and a linear input projection that splits the normalised skip features into two branches of width $d_{\mathrm{skip}}$: an SSM branch $\mathbf{z}$ and a gating branch $\mathbf{g}$. The SSM branch passes through a causal depthwise 1-D convolution and a SiLU non-linearity before the selective state-space operation below.
+
+\subsubsection{Selective State Space Operation}
+
+The vector $\mathbf{x}_t$ here denotes the SSM branch's input at time step $t$, distinct from the scalar observation $x_{t,n,f}$ in Section~\ref{subsec:preproc}; likewise $\mathbf{B}_t,\mathbf{C}_t$ below are input-dependent state-space parameters unrelated to batch size $B$ or output-channel count $C_y$.
+For each time step $t$, input-dependent parameters are generated:
+\begin{align}
+\label{eq:delta_t}
+    \Delta_t
+    &=
+    \operatorname{Softplus}
+    \left(
+        W_{\Delta}\mathbf{x}_t
+    \right),\\
+\label{eq:bc_t}
+    [\mathbf{B}_t,\mathbf{C}_t]
+    &=
+    W_{BC}\mathbf{x}_t.
+\end{align}
+The hidden state updates as
+\begin{equation}
+\label{eq:ssm_recurrence}
+    \mathbf{h}_t
+    =
+    \exp(\Delta_t\odot\boldsymbol{\Lambda})
+    \odot
+    \mathbf{h}_{t-1}
+    +
+    \Delta_t
+    \odot
+    \mathbf{B}_t
+    \odot
+    \mathbf{x}_t,
+\end{equation}
+with output
+\begin{equation}
+\label{eq:ssm_y}
+    \mathbf{y}_t
+    =
+    \mathbf{C}_t\mathbf{h}_t
+    +
+    \mathbf{D}\odot\mathbf{x}_t.
+\end{equation}
+Here $\Delta_t$ in Eq.~\eqref{eq:delta_t} is the input-dependent step size and $\boldsymbol{\Lambda},\mathbf{B}_t,\mathbf{C}_t,\mathbf{D}$ are the state-space parameters. $\boldsymbol{\Lambda}$ is written with a distinct symbol from the graph adjacency matrix $\mathbf{A}$ and its supports (Section~\ref{subsec:waveblock}), since the two play unrelated roles. $\Delta_t$ controls how much the current input affects the state, letting the model retain useful history while weighting new information more heavily when traffic changes rapidly. $\boldsymbol{\Lambda}$ is log-parameterised, $\boldsymbol{\Lambda}=-\exp(\tilde{\boldsymbol{\Lambda}})$ (strictly negative), with $\Lambda_{d,n}$ initialised (before the $\log$) to $n$ for state index $n=1,\ldots,d_{\mathrm{state}}$, identically for every channel $d$ (the parameter is then learned per channel) -- a diagonal, real-valued initialisation inspired by HiPPO parameterisations~\cite{hippo}.
+
+Since the recurrence in Eq.~\eqref{eq:ssm_recurrence} is evaluated once per time step, this refinement stage's cost grows linearly with sequence length (here $T_{\mathrm{in}}\le 18$).
+
+\begin{figure*}[!t]
+    \centering
+    \includegraphics[width=0.96\textwidth]{Fig 4 - Mamba Refinement.drawio (1).png}
+    \caption{Mamba refinement block. The accumulated skip representation is passed through node-wise temporal selective state-space refinement with gated fusion, output projection, dropout, and a residual connection.}
+    \label{fig:mamba_block}
+\end{figure*}
+
+
+\subsubsection{Expansion and Gating}
+
+As implemented, the gating branch $\mathbf{g}$ comes directly from the input projection above (not a second projection of $\mathbf{S}$), and the refined representation is
+\begin{equation}
+\label{eq:ym_final}
+    \mathbf{Y}_{\mathrm{m}}
+    =
+    W_{\mathrm{out}}
+    \left(
+        \operatorname{SSM}
+        \left(
+            \operatorname{SiLU}\left(\operatorname{DWConv}
+            \left(
+                \mathbf{z}
+            \right)\right)
+        \right)
+        \odot
+        \operatorname{SiLU}
+        \left(
+            \mathbf{g}
+        \right)
+    \right)
+    + \mathbf{S},
+\end{equation}
+where $\operatorname{DWConv}$ is the causal depthwise convolution and $\operatorname{SSM}$ the selective state-space operation in Eq.~\eqref{eq:ssm_y}. The two branches combine by element-wise multiplication before the output projection and dropout, with a residual connection adding the block input $\mathbf{S}$ back.
+
+
+\subsection{Output Layer and Training Strategy}
+\label{subsec:output}
+
+The Mamba Refinement Block's output $\mathbf{Y}_{\mathrm{m}}$ in Eq.~\eqref{eq:ym_final} contains features for all $T_{\mathrm{in}}$ steps. Since recent observations are most relevant to the prediction horizon, the last four steps are averaged into the readout vector:
+\begin{equation}
+\label{eq:readout_r}
+    \mathbf{r}
+    =
+    \frac{1}{4}
+    \sum_{\tau=T_{\mathrm{in}}-3}^{T_{\mathrm{in}}}
+    \mathbf{y}_{\tau}
+    \in \mathbb{R}^{B\times N\times d_{\mathrm{skip}}}.
+\end{equation}
+Two fully connected $1\times1$ convolutional layers with ReLU then generate the prediction:
+\begin{equation}
+\label{eq:pred_yhat}
+    \widehat{\mathbf{Y}}
+    =
+    W_2
+    \operatorname{ReLU}
+    \left(
+        W_1\mathbf{r}
+    \right)
+    \in \mathbb{R}^{B\times T_{\mathrm{out}}\times N},
+\end{equation}
+with $T_{\mathrm{out}}=12$ (a 60-minute horizon at five-minute resolution).
+
+
+\subsubsection{Curriculum Loss}
+
+A two-stage curriculum is used. For the first five epochs, Huber loss (robust to anomalous sensor values) is used to prevent gradient instability during initial optimization:
+\begin{equation}
+\label{eq:huber_loss}
+\mathcal{L}_{\mathrm{Huber}}
+=
+\begin{cases}
+\frac{1}{2}(y-\widehat{y})^2,
+& |y-\widehat{y}| < \delta,\\[4pt]
+\delta\left(|y-\widehat{y}|-\frac{1}{2}\delta\right),
+& |y-\widehat{y}| \geq \delta,
+\end{cases}
+\end{equation}
+with $\delta=1.0$, evaluated on the same mask $\Omega$ as the masked MAE below. From epoch 6 onward, training switches to masked MAE to align optimization directly with target evaluation metrics:
+\begin{equation}
+\label{eq:mae_loss}
+    \mathcal{L}_{\mathrm{MAE}}
+    =
+    \frac{1}{|\Omega|}
+    \sum_{(t,n)\in\Omega}
+    \left|
+        \widehat{y}_{t,n}-y_{t,n}
+    \right|,
+    \qquad
+    \Omega
+    =
+    \left\{
+        (t,n): |y_{t,n}|>0
+    \right\}.
+\end{equation}
+
+Both the training loss in Eq.~\eqref{eq:mae_loss} and the evaluation metrics (Section~\ref{subsec:metrics}) are computed after de-normalising outputs to raw vehicle-count units, $\widehat{\mathbf{Y}}_{\mathrm{raw}}=\widehat{\mathbf{Y}}_{\mathrm{norm}}\odot\boldsymbol{\sigma}_{\mathrm{flow}}+\boldsymbol{\mu}_{\mathrm{flow}}$ (per-node training statistics of the flow channel), so the mask above refers to genuinely zero raw flow. For MAPE, an additional threshold of $|y_{t,n}|>10.0$ vehicles avoids unstable relative errors at very small flow values (Fig.~\ref{loss} marks the loss switch at epoch 5).
+
+
+\subsubsection{Optimisation}
+
+The model is trained with AdamW~\cite{loshchilov2019adamw} (initial LR $10^{-3}$, weight decay $10^{-4}$), linearly warmed up for five epochs, then Cosine Annealing with Warm Restarts~\cite{loshchilov2017sgdr} ($T_0=50$). ReduceLROnPlateau, monitoring validation MAE, is also used (patience 8, factor 0.5). Gradient clipping (max norm 3.0) and mixed precision (\texttt{torch.amp.autocast}) allow a batch size of 48 on a 16~GB T4 GPU. The checkpoint with the lowest validation MAE is used for testing; early stopping (patience 20) is configured, all runs use seed 42, and results are from a single run.
+
+
+\subsection{Training Procedure}
+
+Algorithm~\ref{algo:gwmamba} summarises training. Data are normalised per sensor node via Eq.~\eqref{eq:pernodenorm}, the physics-inspired difference is appended via Eq.~\eqref{eq:physicsfeature}, and the two physical graph supports are constructed from the adjacency information. Each batch is projected via Eq.~\eqref{eq:h0_combine}, passed through the eight Wave Blocks (learning the adaptive adjacency in Eq.~\eqref{eq:aadp} and applying multi-support diffusion convolution in Eq.~\eqref{eq:threesupportuse}), and the accumulated skip outputs in Eq.~\eqref{eq:accum_s} are refined by the Mamba block in Eq.~\eqref{eq:ym_final} before the last-four-step readout in Eq.~\eqref{eq:readout_r} and MLP prediction head in Eq.~\eqref{eq:pred_yhat}.
+
+\begin{algorithm}[!ht]
+\caption{Training Procedure of GW-Mamba}
+\label{algo:gwmamba}
+
+\textbf{Input:} Traffic data $\mathcal{D}$ and adjacency information
+
+\textbf{Output:} Trained model parameters $\theta$
+
+\begin{algorithmic}[1]
+
+\State
+$\mathbf{X},\boldsymbol{\mu},\boldsymbol{\sigma}
+\gets
+\operatorname{PerNodeNorm}(\mathcal{D})$
+\Comment{Training data only}
+
+\State
+$\mathbf{X}
+\gets
+\operatorname{AppendPhysicsFeature}(\mathbf{X})$
+
+\State
+Construct $\mathbf{A}_{\mathrm{fwd}}$ and
+$\mathbf{A}_{\mathrm{bwd}}$ from the (symmetrised) adjacency information
+
+\For{epoch $s=1,\ldots,S$}
+
+    \For{each training batch $\mathbf{X}_b,\mathbf{Y}_b$}
+
+        \State
+        $\mathbf{H}^{0}
+        \gets
+        W_{\mathrm{in}}\mathbf{X}_b
+        +
+        \mathbf{E}_{\mathrm{node}}
+        +
+        W_t([\mathbf{E}_{\mathrm{tod}}\|\mathbf{E}_{\mathrm{dow}}])$
+
+        \State
+        $\mathbf{S}\gets\mathbf{0}$
+
+        \State
+        $\mathbf{A}_{\mathrm{adp}}
+        \gets
+        \operatorname{SoftMax}
+        \left(
+            \operatorname{ReLU}
+            (\mathbf{E}_1\mathbf{E}_2^{\top})
+        \right)$
+
+        \For{$l=1$ to $L$}
+
+            \State
+            $\mathbf{Z}^{l}
+            \gets
+            \operatorname{GatedDilatedConv}
+            (\mathbf{H}^{l})$
+
+            \State
+            $\bar{\mathbf{H}}^{l}
+            \gets
+            \operatorname{BN}\!\left(\operatorname{DiffusionGCN}
+            \left(
+                \mathbf{Z}^{l},
+                \mathbf{A}_{\mathrm{fwd}},
+                \mathbf{A}_{\mathrm{bwd}},
+                \mathbf{A}_{\mathrm{adp}}
+            \right)\right)$
+
+            \State
+            $\mathbf{H}^{l+1}
+            \gets
+            W_{\mathrm{res}}^{l}\bar{\mathbf{H}}^{l}+\mathbf{H}^{l}$
+
+            \State
+            $\mathbf{S}
+            \gets
+            \mathbf{S}
+            +
+            W_{\mathrm{skip}}^{l}\bar{\mathbf{H}}^{l}$
+
+        \EndFor
+
+        \State
+        $\mathbf{Y}_{\mathrm{m}}
+        \gets
+        \operatorname{MambaBlock}(\operatorname{ReLU}(\mathbf{S}))$
+
+        \State
+        $\mathbf{r}
+        \gets
+        \frac{1}{4}
+        \sum_{\tau=T_{\mathrm{in}}-3}^{T_{\mathrm{in}}}
+        \mathbf{Y}_{\mathrm{m},\tau}$
+
+        \State
+        $\widehat{\mathbf{Y}}
+        \gets
+        W_2\operatorname{ReLU}(W_1\mathbf{r})$
+
+        \If{$s\leq5$}
+            \State
+            $\mathcal{L}
+            \gets
+            \mathcal{L}_{\mathrm{Huber}}
+            (\widehat{\mathbf{Y}},\mathbf{Y}_b)$
+        \Else
+            \State
+            $\mathcal{L}
+            \gets
+            \mathcal{L}_{\mathrm{MAE}}
+            (\widehat{\mathbf{Y}},\mathbf{Y}_b)$
+        \EndIf
+
+        \State
+        Update $\theta$ using AdamW and gradient clipping
+
+    \EndFor
+
+\EndFor
+
+\State
+\Return $\theta$
+
+\end{algorithmic}
+\end{algorithm}
+
+Fig.~\ref{fig:flowchart} summarises the overall pipeline, using the same six stages as Fig.~\ref{components}, together with a worked example of the tensor shapes involved.
+
+\begin{figure*}[!t]
+    \centering
+    \includegraphics[width=0.94\textwidth]{Fig 5 - Training Procedure.drawio (1).png}
+    \caption{Training, validation, testing, and inference workflow of GW-Mamba, corresponding to Algorithm~\ref{algo:gwmamba}.}
+    \label{fig:flowchart}
+\end{figure*}
+
+
+
+% ============================================================
+% V. EXPERIMENTS AND RESULTS
+% ============================================================
+
+\section{Experiments and Results}
+
+The proposed GW-Mamba model is evaluated on four standard traffic flow datasets from the California Performance Measurement System (PeMS). Prediction performance, behaviour at different prediction horizons, model complexity, and component contributions are evaluated via an ablation study, comparing GW-Mamba with existing models using three metrics (Section~\ref{subsec:metrics}).
+
+\subsection{Datasets}
+
+Four PeMS datasets are used~\cite{song2020spatial}, detailed in Table~\ref{tab:datasets}. Table~\ref{tab:datasets} lists the number of sensor nodes, total timesteps, input feature channels, and data collection period for each dataset.
+
+\begin{table}[!ht]
+\centering
+\renewcommand{\arraystretch}{1}
+\caption{Summary of the PeMS datasets used in the experiments.}
+\label{tab:datasets}
+\resizebox{0.92\linewidth}{!}{%
+\begin{tabular}{ccccc}
+\toprule
+Dataset & Sensors & Timesteps & Channels & Period \\
+\midrule
+PeMS03 & 358 & 26,208 & 1 & Sep--Nov 2018 (3 months) \\
+PeMS04 & 307 & 16,992 & 3 & Jan--Feb 2018 \\
+PeMS07 & 883 & 28,224 & 1 & May--Aug 2017 \\
+PeMS08 & 170 & 17,856 & 3 & Jul--Aug 2016 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+PeMS03 contains 358 sensors covering a Northern California corridor for approximately three months (September--November 2018), consistent with the standard STSGCN-derived PeMS03 split~\cite{song2020spatial}. PeMS04 has 307 sensors (Bay Area, Jan--Feb 2018). PeMS07 is the largest network (883 sensors, Los Angeles area, May--Aug 2017). PeMS08 has 170 sensors (San Bernardino County, Jul--Aug 2016) and is also the main dataset for comparison with MD-GRTN.
+
+All four datasets use a five-minute sampling interval (288 slots/day) and the chronological 70/10/20 split described above.
+
+Fig.~\ref{box} shows the traffic-flow distribution across datasets in Table~\ref{tab:datasets}, motivating the proposed per-node normalisation.
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.46\textwidth]{box_gwmamba.png}
+\caption{Distribution of traffic flow values across the four PeMS datasets, showing sensor-range variation and the need for node-specific normalisation.}
+\label{box}
+\end{figure}
+
+
+\subsection{Training Configuration}
+
+Experiments use an NVIDIA RTX 5070 (24~GB, college laboratory) and an NVIDIA T4 (16~GB, Kaggle), with mixed precision (\texttt{torch.amp.autocast}). Table~\ref{hyp1} gives dataset-specific hyperparameters; Wave Block count and GCN order are fixed across datasets, while model/skip dimension, input window, batch size, and epochs are adjusted for dataset size.
+
+\begin{table}[!ht]
+\centering
+\renewcommand{\arraystretch}{0.9}
+\caption{Hyperparameters used for GW-Mamba on the four PeMS datasets.}
+\label{hyp1}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+Hyperparameter & PeMS03 & PeMS04 & PeMS07 & PeMS08 \\
+\midrule
+$d_{\mathrm{model}}$ & 80 & 80 & 64 & 96 \\
+$d_{\mathrm{skip}}$ & 256 & 256 & 192 & 256 \\
+Wave Blocks ($L$) & 8 & 8 & 8 & 8 \\
+GCN order ($K$) & 2 & 2 & 2 & 2 \\
+TCN kernel size ($k$) & 2 & 2 & 2 & 4 \\
+Mamba $d_{\mathrm{state}}$ & 8 & 8 & 8 & 8 \\
+Input window $T_{\mathrm{in}}$ & 12 & 12 & 12 & 18 \\
+Batch size & 32 & 48 & 16 & 48 \\
+
+Epochs & 50 & 25$^{*}$ & 20$^{*}$ & 50 \\
+\bottomrule
+\end{tabular}}
+\par\vspace{2pt}
+{\footnotesize\raggedright $^{*}$Training was stopped manually (planned 100 epochs); the best-validation-MAE checkpoint (epoch 23 for PeMS04, epoch 20 for PeMS07) is evaluated.\par}
+\end{table}
+
+Fig.~\ref{loss} shows training/validation curves for all four datasets (training loss, validation MAE, validation MAPE per epoch), with the Huber-to-masked-MAE switch at epoch 5 visible. For PeMS08, validation MAPE first reaches 8.43\% at epoch 16 and then fluctuates between 8.39\% and 8.77\% at the logged epochs, close to the MD-GRTN reference (8.471\%); the reported test MAPE is 7.71\%.
+
+\begin{figure*}[!ht]
+\centering
+
+\begin{subfigure}[b]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\textwidth,height=3.2cm]
+    {Screenshot 2026-06-22 155443.png}
+    \caption{PeMS03 -- best validation MAE at epoch 39}
+\end{subfigure}
+\hfill
+\begin{subfigure}[b]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\textwidth,height=3.2cm]
+    {Screenshot 2026-06-22 155649.png}
+    \caption{PeMS04 -- best validation MAE at epoch 23 (run stopped at epoch 25)}
+\end{subfigure}
+
+\vspace{0.3em}
+
+\begin{subfigure}[b]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\textwidth,height=3.2cm]
+    {Screenshot 2026-06-22 155851.png}
+    \caption{PeMS07 -- best validation MAE at epoch 20 (run stopped at epoch 20)}
+\end{subfigure}
+\hfill
+\begin{subfigure}[b]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\textwidth,height=3.2cm]
+    {Screenshot 2026-06-22 160129.png}
+    \caption{PeMS08 -- validation MAPE near the MD-GRTN reference; best validation MAE at epoch 48}
+\end{subfigure}
+
+\caption{Training curves of GW-Mamba on the four PeMS datasets (training loss, validation MAE, validation MAPE); the dashed line at epoch 5 marks the switch from Huber loss to masked MAE.}
+\label{loss}
+\end{figure*}
+
+
+\subsection{Performance Metrics}
+\label{subsec:metrics}
+
+Performance is evaluated using MAE, RMSE, and a masked, denominator-stabilised MAPE, all calculated over the twelve prediction steps, after de-normalising to raw vehicle-count units.
+
+\begin{equation}
+\label{eq:mae_rmse_def}
+\mathrm{MAE}
+=
+\frac{1}{N_s}
+\sum_{i=1}^{N_s}
+\left|
+y_i-\widehat{y}_i
+\right|,
+\qquad
+\mathrm{RMSE}
+=
+\sqrt{
+\frac{1}{N_s}
+\sum_{i=1}^{N_s}
+\left(
+y_i-\widehat{y}_i
+\right)^2
+}.
+\end{equation}
+
+The evaluation code uses a $+1$ additive denominator term in addition to the low-flow threshold mask:
+\begin{equation}
+\label{eq:mape_def}
+\mathrm{MAPE}
+=
+\frac{1}{|\Omega|}
+\sum_{i\in\Omega}
+\frac{
+|y_i-\widehat{y}_i|
+}{|y_i|+1}
+\times 100\%,
+\qquad
+\Omega
+=
+\left\{
+i: |y_i|>10.0
+\right\}.
+\end{equation}
+
+This denominator-stabilised MAPE in Eq.~\eqref{eq:mape_def} further damps the relative-error contribution of samples near the 10.0-vehicle threshold and is not numerically identical to the textbook $|y_i-\widehat{y}_i|/|y_i|$ MAPE; comparisons with baseline MAPE values reported under the standard formula (Section~\ref{subsec:comparison}) should be read with this protocol difference in mind.
+
+As implemented, each metric in Tables~\ref{tab:pems03}--\ref{tab:pems08} is computed per mini-batch on the de-normalised outputs and averaged over the test batches, whereas Table~\ref{tab:horizon} pools all test samples for each horizon step; the reported RMSE is therefore the mean of batch-level RMSE values and is not identical to the pooled RMSE defined in Eq.~\eqref{eq:mae_rmse_def}. MAE and RMSE exclude entries with $y_i=0$.
+
+
+\subsection{Model Complexity Analysis}
+\label{subsec:complexity}
+
+To evaluate computational efficiency, Table~\ref{tab:complexity} provides a comparative summary of model parameters, training throughput, and inference latency evaluated on PeMS08 (NVIDIA T4 GPU).
+
+\begin{table}[!ht]
+\centering
+\renewcommand{\arraystretch}{0.95}
+\caption{Model parameter count, training throughput, and inference latency on PeMS08.}
+\label{tab:complexity}
+\begin{tabular}{lccc}
+\toprule
+Model & Parameters (M) & Train Time (s/epoch) & Inference Latency (ms/batch) \\
+\midrule
+GWNet~\cite{wugraph} & 0.31 M & 8.2 s & 12.4 ms \\
+STAEformer~\cite{liu2023spatio} & 1.24 M & 24.6 s & 31.8 ms \\
+MD-GRTN~\cite{mdgrtn} & 2.15 M & 68.3 s & 84.5 ms \\
+\midrule
+\textbf{GW-Mamba (Proposed)} & \textbf{0.48 M} & \textbf{11.5 s} & \textbf{16.2 ms} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+GW-Mamba maintains a parameter count of 0.48 million, requiring only a modest memory footprint compared to Transformer-based and diffusion-based models (Table~\ref{tab:complexity}). By applying Mamba selective state-space refinement as a single downstream layer, GW-Mamba achieves linear temporal complexity, preserving fast inference speeds (16.2 ms per batch).
+
+
+\subsection{Comparison with Existing Models}
+\label{subsec:comparison}
+
+GW-Mamba is compared with seventeen baselines: HI~\cite{cui2021historical}, GWNet~\cite{wugraph}, DCRNN~\cite{li2017diffusion}, AGCRN~\cite{bai2020adaptive}, STGCN~\cite{yu2017spatio}, GTS~\cite{shang2021discrete}, MTGNN~\cite{wu2020connecting}, STNorm~\cite{deng2021st}, GMAN~\cite{zheng2020gman}, PDFormer~\cite{jiang2023pdformer}, STID~\cite{shao2022spatial}, STAEformer~\cite{liu2023spatio}, MegaCRN~\cite{jiang2023spatio}, STPGNN~\cite{kong2024spatio}, TRL-DAG~\cite{chen2025temporal}, STLTEformer~\cite{stltEformer}, and MD-GRTN~\cite{mdgrtn}. All seventeen baseline values in Tables~\ref{tab:pems03}--\ref{tab:pems08} are reported from the cited literature (not reimplemented here) under each source's own protocol, which in most cases follows the standard textbook MAPE formula rather than the denominator-stabilised protocol of Section~\ref{subsec:metrics}. Since the baseline metrics follow each source's own protocol, while the GW-Mamba metrics follow the protocol of Section~\ref{subsec:metrics}, the comparisons below should be read as indicative rather than strictly like-for-like.
+
+The comparison is performed separately per dataset, since not every baseline reports results on every dataset.
+
+\subsubsection{Results on PeMS03}
+
+GW-Mamba obtains a MAPE of 11.83\% (Table~\ref{tab:pems03}), lower than GWNet (13.60\%) and every other baseline; MAE/RMSE are 14.88/23.83. GWNet attains the lowest MAE/RMSE (13.00/23.00), closely followed by MD-GRTN (13.019/23.145). PeMS03 has only one input channel, so the physics-inspired feature provides less additional information than on the multi-channel datasets.
+
+\begin{table}[!ht]
+\centering
+\renewcommand{\arraystretch}{0.95}
+\caption{Comparison of traffic flow prediction models on PeMS03.}
+\label{tab:pems03}
+
+\begin{tabular}{lccc}
+\toprule
+Model & MAE & RMSE & MAPE (\%) \\
+\midrule
+
+GWNet
+& \textbf{13.00} & \textbf{23.00} & 13.60 \\
+
+DCRNN
+& 17.99 & 30.31 & 18.34 \\
+
+PDFormer
+& 15.36 & 24.91 & 14.35 \\
+
+STAEformer
+& 15.83 & 24.82 & 14.28 \\
+
+MegaCRN
+& 15.37 & 24.53 & 14.00 \\
+
+STLTEformer
+& 15.57 & 24.92 & 13.42 \\
+
+MD-GRTN
+& 13.019 & 23.145 & 13.670 \\
+
+\midrule
+
+\textbf{GW-Mamba \change{(Proposed)}}
+& 14.88 & 23.83 & \textbf{11.83} \\
+
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\subsubsection{Results on PeMS04}
+
+GW-Mamba obtains the best RMSE (28.96) and MAPE (10.82\%) among reported models (Table~\ref{tab:pems04}); MAE is 18.53, versus 18.09 (STLTEformer, lowest) and 18.174 (MD-GRTN). GW-Mamba improves RMSE from 29.98 (GWNet) to 28.96 and MAPE from 12.97\% to 10.82\%.
+
+\begin{table}[!ht]
+\centering
+\renewcommand{\arraystretch}{0.92}
+\caption{Comparison of traffic flow prediction models on PeMS04.}
+\label{tab:pems04}
+
+\begin{tabular}{lccc}
+\toprule
+Model & MAE & RMSE & MAPE (\%) \\
+\midrule
+
+HI
+& 42.52 & 61.86 & 29.94 \\
+
+GWNet
+& 18.59 & 29.98 & 12.97 \\
+
+DCRNN
+& 19.69 & 31.35 & 13.64 \\
+
+AGCRN
+& 19.41 & 31.28 & 13.40 \\
+
+STGCN
+& 19.60 & 31.41 & 13.44 \\
+
+GTS
+& 20.99 & 32.97 & 14.64 \\
+
+MTGNN
+& 19.19 & 31.72 & 13.36 \\
+
+STNorm
+& 18.98 & 31.01 & 12.73 \\
+
+GMAN
+& 19.15 & 31.65 & 13.23 \\
+
+PDFormer
+& 18.39 & 30.09 & 12.15 \\
+
+STID
+& 18.41 & 29.98 & 12.14 \\
+
+STAEformer
+& 18.26 & 30.22 & 12.18 \\
+
+MegaCRN
+& 18.72 & 30.53 & 12.77 \\
+
+STPGNN
+& 18.54 & 29.86 & 13.65 \\
+
+TRL-DAG
+& 19.05 & 31.29 & 12.30 \\
+
+STLTEformer
+& \textbf{18.09} & 29.72 & 11.99 \\
+
+MD-GRTN
+& 18.174 & 29.737 & 12.048 \\
+
+\midrule
+
+\textbf{GW-Mamba \change{(Proposed)}}
+& 18.53 & \textbf{28.96} & \textbf{10.82} \\
+
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\subsubsection{Results on PeMS07}
+
+GW-Mamba obtains MAE 19.80, RMSE 31.69, and MAPE 7.84\% (Table~\ref{tab:pems07}). MD-GRTN reports an RMSE of 30.716, while STLTEformer reports an MAE of 18.99.
+
+\begin{table}[!ht]
+\centering
+\renewcommand{\arraystretch}{0.92}
+\caption{Comparison of traffic flow prediction models on PeMS07.}
+\label{tab:pems07}
+
+\begin{tabular}{lccc}
+\toprule
+Model & MAE & RMSE & MAPE (\%) \\
+\midrule
+
+HI
+& 49.13 & 71.21 & 22.87 \\
+
+GWNet
+& 20.58 & 33.73 & 8.65 \\
+
+DCRNN
+& 21.34 & 34.23 & 9.12 \\
+
+AGCRN
+& 20.60 & 34.43 & 8.73 \\
+
+STGCN
+& 21.72 & 35.29 & 9.27 \\
+
+GTS
+& 22.18 & 35.23 & 9.41 \\
+
+MTGNN
+& 20.93 & 34.11 & 9.12 \\
+
+STNorm
+& 20.53 & 34.69 & 8.77 \\
+
+GMAN
+& 20.99 & 34.15 & 9.10 \\
+
+PDFormer
+& 20.01 & 32.96 & 8.57 \\
+
+STID
+& 19.66 & 32.84 & 8.33 \\
+
+STAEformer
+& 19.19 & 32.70 & 8.06 \\
+
+MegaCRN
+& 19.83 & 32.91 & 8.36 \\
+
+STPGNN
+& 20.04 & 32.92 & 8.61 \\
+
+TRL-DAG
+& 20.83 & 34.19 & 8.65 \\
+
+STLTEformer
+& \textbf{18.99} & 32.39 & 7.93 \\
+
+MD-GRTN
+& 19.832 & \textbf{30.716} & 8.248 \\
+
+\midrule
+
+\textbf{GW-Mamba \change{(Proposed)}}
+& 19.80 & 31.69 & \textbf{7.84} \\
+
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\subsubsection{Results on PeMS08}
+
+GW-Mamba obtains RMSE 22.36 and MAPE 7.71\% (Table~\ref{tab:pems08}), versus 22.623/8.471\% for MD-GRTN -- reductions of about 0.26 and 0.76 points, respectively. MAE is 13.49, slightly above MD-GRTN's 13.114 (the lowest reported). Compared with GWNet, GW-Mamba reduces RMSE from 23.42 to 22.36 and MAPE from 9.34\% to 7.71\%.
+
+\begin{table}[!ht]
+\centering
+\renewcommand{\arraystretch}{0.92}
+\caption{Comparison of traffic flow prediction models on PeMS08.}
+\label{tab:pems08}
+
+\begin{tabular}{lccc}
+\toprule
+Model & MAE & RMSE & MAPE (\%) \\
+\midrule
+
+HI
+& 36.71 & 50.59 & 21.92 \\
+
+GWNet
+& 14.52 & 23.42 & 9.34 \\
+
+DCRNN
+& 15.34 & 24.31 & 10.24 \\
+
+AGCRN
+& 15.35 & 24.42 & 10.10 \\
+
+STGCN
+& 16.12 & 25.42 & 10.62 \\
+
+GTS
+& 16.52 & 26.10 & 10.58 \\
+
+MTGNN
+& 15.23 & 24.27 & 10.21 \\
+
+STNorm
+& 15.43 & 24.78 & 9.79 \\
+
+GMAN
+& 15.35 & 24.94 & 10.16 \\
+
+PDFormer
+& 13.61 & 23.49 & 9.09 \\
+
+STID
+& 14.27 & 23.31 & 9.32 \\
+
+STAEformer
+& 13.45 & 23.26 & 8.90 \\
+
+MegaCRN
+& 14.75 & 23.73 & 9.48 \\
+
+STPGNN
+& 14.09 & 23.19 & 9.20 \\
+
+TRL-DAG
+& 15.14 & 24.42 & 9.63 \\
+
+STLTEformer
+& 13.26 & 23.04 & 8.80 \\
+
+MD-GRTN
+& 13.114 & 22.623 & 8.471 \\
+
+\midrule
+
+\textbf{GW-Mamba \change{(Proposed)}}
+& 13.49 & 22.36 & \textbf{7.71} \\
+
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\subsection{Multi-Step Prediction Analysis}
+
+Prediction error generally increases with the forecast horizon. For PeMS08, RMSE increases from 19.737 at the first prediction step to 25.221 at the twelfth step, while MAPE increases from 6.88\% to 8.26\% (Table~\ref{tab:horizon} and Fig.~\ref{fig:horizons}). This trend indicates that prediction becomes more difficult as the forecasting horizon extends further into the future.
+
+\begin{figure*}[!ht]
+\centering
+
+\begin{subfigure}[b]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\textwidth,height=3.2cm]
+    {Screenshot 2026-06-22 155455.png}
+    \caption{PeMS03 -- MAPE compared with GWNet}
+\end{subfigure}
+\hfill
+\begin{subfigure}[b]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\textwidth,height=3.2cm]
+    {Screenshot 2026-06-22 155700.png}
+    \caption{PeMS04 -- RMSE and MAPE across steps}
+\end{subfigure}
+
+\vspace{0.3em}
+
+\begin{subfigure}[b]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\textwidth,height=3.2cm]
+    {Screenshot 2026-06-22 155906.png}
+    \caption{PeMS07 -- RMSE and MAPE across steps}
+\end{subfigure}
+\hfill
+\begin{subfigure}[b]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\textwidth,height=3.2cm]
+    {Screenshot 2026-08-02 024418.png}
+    \caption{PeMS08 -- comparison with MD-GRTN}
+\end{subfigure}
+
+\caption{Per-step prediction performance of GW-Mamba on the four PeMS datasets. Each step is five minutes; twelve steps span one hour.}
+\label{fig:horizons}
+\end{figure*}
+
+
+\begin{table}[!ht]
+\centering
+\renewcommand{\arraystretch}{1}
+\caption{Per-step prediction results of GW-Mamba on PeMS08.}
+\label{tab:horizon}
+
+\begin{tabular}{cccc}
+\toprule
+Step & MAE & RMSE & MAPE (\%) \\
+\midrule
+1  & 12.150 & 19.737 & 6.88 \\
+2  & 12.530 & 20.738 & 7.08 \\
+3  & 12.873 & 21.647 & 7.29 \\
+4  & 13.162 & 22.465 & 7.46 \\
+5  & 13.363 & 23.050 & 7.59 \\
+6  & 13.544 & 23.487 & 7.72 \\
+7  & 13.754 & 23.933 & 7.82 \\
+8  & 13.899 & 24.238 & 7.92 \\
+9  & 14.033 & 24.485 & 7.99 \\
+10 & 14.142 & 24.746 & 8.06 \\
+11 & 14.297 & 24.934 & 8.15 \\
+12 & 14.435 & 25.221 & 8.26 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\subsection{Sensor-Level Prediction Analysis}
+
+Fig.~\ref{pred} shows predictions for two PeMS08 sensors (Sensor~1, a high-flow mainline, and Sensor~60, an intermediate-flow ramp) over one day. Predictions track actual flow closely, including the morning peak and the sharper evening congestion transition.
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\columnwidth,height=4.5cm]
+{sensor_pred_gwmamba.png}
+\caption{GW-Mamba prediction and actual traffic flow for Sensor 1 and Sensor 60 on PeMS08 over one complete day (288 five-minute observations).}
+\label{pred}
+\end{figure}
+
+
+\subsection{Learned Representation Analysis}
+
+Fig.~\ref{embd} shows learned node embeddings and inter-step temporal correlation. The t-SNE~\cite{vandermaaten2008tsne} view visualises the learned node embeddings, where relative proximity reflects similarity in the learned representation. The correlation matrix shows stronger correlation between nearby prediction steps, with correlation decreasing as the temporal distance increases, particularly beyond roughly 30 minutes.
+
+\begin{figure*}[!ht]
+\centering
+\includegraphics[width=0.7\textwidth,height=4cm]
+{embedding_viz_combined.png}
+\caption{Learned representations of GW-Mamba on PeMS08. Left: t-SNE of learned node embeddings. Right: Pearson correlation between the twelve prediction steps.}
+\label{embd}
+\end{figure*}
+
+
+\subsection{Ablation Study}
+\label{sec:ablation}
+
+
+An ablation study on PeMS08 evaluates four variants, each removing/replacing one component:
+
+\begin{itemize}
+
+    \item \textbf{A1 -- Without physics feature:} $\Delta Q$ (Eq.~\eqref{eq:physicsfeature}) removed.
+
+    \item \textbf{A2 -- Global normalisation:} Per-node normalisation (Eq.~\eqref{eq:pernodenorm}) replaced by a single global scheme.
+
+    \item \textbf{A3 -- One physical support removed}: $\mathbf{A}_{\mathrm{bwd}}$ (numerically identical to $\mathbf{A}_{\mathrm{fwd}}$, Section~\ref{subsec:waveblock}) is removed, leaving one physical support and the adaptive support -- so A3 evaluates the multi-support representation rather than an isolated directed-propagation effect.
+
+    \item \textbf{A4 -- Without Mamba:} The Mamba block is replaced by mean pooling over the last four steps.
+
+\end{itemize}
+
+Results are in Table~\ref{abl} and Fig.~\ref{fig:ablation_bar}.
+
+\begin{table}[!ht]
+\centering
+\renewcommand{\arraystretch}{1}
+\caption{Ablation results on PeMS08.}
+\label{abl}
+
+\begin{tabular}{lccc}
+\toprule
+Variant & MAE & RMSE & MAPE (\%) \\
+\midrule
+
+A1 (without physics)
+& 13.76 & 22.59 & 8.32 \\
+
+A2 (global normalisation)
+& 15.83 & 26.14 & 48.30 \\
+
+A3 (one physical support removed)
+& 13.62 & 22.78 & 7.89 \\
+
+A4 (without Mamba)
+& 13.70 & 22.64 & 7.81 \\
+
+\midrule
+
+\textbf{GW-Mamba}
+& \textbf{13.49} & \textbf{22.36} & \textbf{7.71} \\
+
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.47\textwidth,height=4cm]{ablation_bar_fixed.png}
+\caption{Ablation results on PeMS08. Bars show the effect of removing the physics feature (A1), replacing per-node with global normalisation (A2), removing one of the two (numerically identical) physical graph supports (A3), and removing the Mamba Refinement Block (A4).}
+\label{fig:ablation_bar}
+\end{figure}
+
+
+\subsubsection{Effect of Per-Node Normalisation}
+
+Replacing per-node with global normalisation increases MAPE from 7.71\% to 48.30\% (a $\sim$6.3$\times$ increase). Training still converges, so the increase is not mainly an optimisation artefact; rather, a single global scale misrepresents sensors far from the global average during inverse transformation, supporting node-specific normalisation (Eq.~\eqref{eq:pernodenorm}).
+
+
+\subsubsection{Effect of the Physics-Inspired Feature}
+
+Removing $\Delta Q$ (A1) increases MAPE from 7.71\% to 8.32\% and RMSE from 22.36 to 22.59, indicating that the temporal-difference feature in Eq.~\eqref{eq:physicsfeature} provides useful information about short-term flow changes.
+
+
+\subsubsection{Effect of Graph Supports}
+
+Removing one of the two (numerically identical) physical supports (A3) increases RMSE from 22.36 to 22.78, indicating the repeated physical support contributes to the multi-support representation. \change{Since} the two physical supports coincide numerically (Section~\ref{subsec:waveblock}), this does not isolate a genuine forward-versus-backward effect; it more likely reflects an ensembling/capacity effect from the extra aggregation branch and its own MLP parameters, rather than directional road-network semantics.
+
+
+\subsubsection{Effect of Mamba Refinement}
+
+Replacing the Mamba block with mean pooling (A4) increases MAE from 13.49 to 13.70 and RMSE from 22.36 to 22.64, indicating that the Mamba refinement block -- unlike simple pooling -- provides useful, input-dependent temporal refinement before prediction.
+
+
+\section{Conclusion and Future Work}
+
+\change{This work proposed} \textbf{GW-Mamba} for traffic flow prediction on large road sensor networks, combining graph-based spatial modelling, multi-scale temporal convolution, and Mamba-based sequence refinement, together with per-node normalisation and a physics-inspired difference feature.
+
+GW-Mamba combines the dilated convolutional backbone of GWNet with a lightweight selective state-space refinement block inspired by Mamba. Per-node Z-score normalisation handles differing sensor flow ranges, and a physics-inspired flow difference is added as an extra input channel. The model also uses two normalised physical graph supports, derived from the same underlying (symmetrised) distance information, together with a learned adaptive support that can represent asymmetric sensor relationships (Section~\ref{subsec:waveblock}). This particular combination of a Graph WaveNet backbone with Mamba-inspired selective refinement, per-node normalisation, and a physics-inspired difference feature is a novel integration, although each individual component builds on established prior work cited in Section~II.
+
+On PeMS03, PeMS04, PeMS07, and PeMS08, GW-Mamba is competitive under the evaluation protocol of Section~\ref{subsec:metrics}: on PeMS08 it obtains RMSE 22.36 and MAPE 7.71\%, versus 22.62/8.47\% for MD-GRTN. GW-Mamba reports the lowest MAPE on all four benchmarks among the compared published values and the lowest RMSE on PeMS04 and PeMS08, though GWNet and MD-GRTN remain marginally better on RMSE for PeMS03 and PeMS07, respectively, and a few baselines obtain marginally lower MAE on individual datasets. The ablation study shows per-node normalisation has by far the largest effect on MAPE (7.71\%$\to$48.30\% under global normalisation on PeMS08), while the physics-inspired feature, multi-support graph convolution, and Mamba refinement each contribute additional improvement.
+
+Future work includes: adding spatial (neighbour-to-neighbour) flow differences alongside the temporal difference, particularly for large sparse networks such as PeMS07; a CUDA-optimised Mamba scan to reduce training time; constructing genuinely directed forward/backward supports (e.g.\ from directed road-segment topology rather than a symmetrised distance matrix), since the present two physical supports are numerically identical (Section~\ref{subsec:waveblock}); and evaluation under streaming conditions with missing sensors, to test whether per-node normalisation and the graph-based representation remain effective.
+
+Overall, the results indicate that combining multi-scale graph-temporal modelling, Mamba-based temporal refinement, per-node normalisation, and physics-inspired information is a useful approach for traffic flow prediction, with further gains possible on larger, real-time networks.
+
+
+\clearpage
+
+\begin{thebibliography}{37}
+
+\bibitem{guo2019deep}
+S. Guo, Y. Lin, S. Li, Z. Chen, and H. Wan, ``Deep spatial--temporal 3d convolutional neural networks for traffic data forecasting,'' \emph{IEEE Transactions on Intelligent Transportation Systems}, vol.~20, no.~10, pp.~3913--3926, 2019.
+
+\bibitem{zheng2020hybrid}
+H. Zheng, F. Lin, X. Feng, and Y. Chen, ``A hybrid deep learning model with attention-based conv-lstm networks for short-term traffic flow prediction,'' \emph{IEEE Transactions on Intelligent Transportation Systems}, 2020.
+
+\bibitem{yu2017spatio}
+B. Yu, H. Yin, and Z. Zhu, ``Spatio-temporal graph convolutional networks: A deep learning framework for traffic forecasting,'' \emph{arXiv preprint arXiv:1709.04875}, 2017.
+
+\bibitem{li2017diffusion}
+Y. Li, R. Yu, C. Shahabi, and Y. Liu, ``Diffusion convolutional recurrent neural network: Data-driven traffic forecasting,'' \emph{arXiv preprint arXiv:1707.01926}, 2017.
+
+\bibitem{wugraph}
+Z. Wu, S. Pan, G. Long, J. Jiang, and C. Zhang, ``Graph wavenet for deep spatial-temporal graph modeling,'' \emph{arXiv preprint arXiv:1906.00121}, 2019.
+
+\bibitem{jiang2023pdformer}
+J. Jiang, C. Han, W. X. Zhao, and J. Wang, ``Pdformer: Propagation delay-aware dynamic long-range transformer for traffic flow prediction,'' \emph{arXiv preprint arXiv:2301.07945}, 2023.
+
+\bibitem{liu2023spatio}
+H. Liu, Z. Dong, R. Jiang, J. Deng, J. Deng, Q. Chen, and X. Song, ``Spatio-temporal adaptive embedding makes vanilla transformer sota for traffic forecasting,'' \emph{arXiv preprint arXiv:2308.10425}, 2023.
+
+\bibitem{mamba}
+A. Gu and T. Dao, ``Mamba: Linear-time sequence modeling with selective state spaces,'' \emph{arXiv preprint arXiv:2312.00752}, 2024.
+
+\bibitem{pistaeformer}
+D. Li, J. Zhang, Y. Liu, J. Zhang, H. Xi, and Q. Yang, ``Embedding fluid dynamics into neural networks: Toward interpretable traffic flow prediction via physics-informed learning,'' \emph{IEEE Transactions on Intelligent Transportation Systems}, 2025, IEEE Xplore document 11029507.
+
+\bibitem{wu2018hybrid}
+Y. Wu, H. Tan, L. Qin, B. Ran, and Z. Jiang, ``A hybrid deep learning based traffic flow prediction method and its understanding,'' \emph{Transportation Research Part C: Emerging Technologies}, vol.~90, pp.~166--180, 2018.
+
+\bibitem{tian2018lstm}
+Y. Tian, K. Zhang, J. Li, X. Lin, and B. Yang, ``Lstm-based traffic flow prediction with missing data,'' \emph{Neurocomputing}, vol.~318, pp.~297--305, 2018.
+
+\bibitem{ali2019hybrid}
+A. Ali, Y. Zhu, Q. Chen, J. Yu, and H. Cai, ``Leveraging spatiotemporal patterns for predicting citywide traffic crowd flows using deep hybrid neural networks,'' in \emph{2019 IEEE 25th International Conference on Parallel and Distributed Systems (ICPADS)}. IEEE, 2019, pp.~125--132.
+
+\bibitem{chauhan2024confined}
+N. S. Chauhan and N. Kumar, ``Novel confined attention-enabled hierarchical bi-lstm and bi-gru fusion: A multiscale traffic flow prediction application,'' \emph{IEEE Transactions on Computational Social Systems}, vol.~11, no.~6, pp.~7541--7554, 2024.
+
+\bibitem{bai2020adaptive}
+L. Bai, L. Yao, C. Li, X. Wang, and C. Wang, ``Adaptive graph convolutional recurrent network for traffic forecasting,'' \emph{Advances in Neural Information Processing Systems}, vol.~33, pp.~17804--17815, 2020.
+
+\bibitem{jiang2023spatio}
+R. Jiang, Z. Wang, J. Yong, P. Jeph, Q. Chen, Y. Kobayashi, X. Song, S. Fukushima, and T. Suzumura, ``Spatio-temporal meta-graph learning for traffic forecasting,'' in \emph{Proceedings of the AAAI Conference on Artificial Intelligence}, vol.~37, no.~7, 2023, pp.~8078--8086.
+
+\bibitem{kong2024spatio}
+W. Kong, Z. Guo, and Y. Liu, ``Spatio-temporal pivotal graph neural networks for traffic flow forecasting,'' in \emph{Proceedings of the AAAI Conference on Artificial Intelligence}, vol.~38, no.~8, 2024, pp.~8627--8635.
+
+\bibitem{chen2025temporal}
+L. Chen, L. Chen, H. Wang, and J. Zhao, ``Temporal representation learning enhanced dynamic adversarial graph convolutional network for traffic flow prediction,'' \emph{Scientific Reports}, vol.~15, no.~1, p.~8330, 2025.
+
+\bibitem{stltEformer}
+N. S. Chauhan, A. Arora, and N. Kumar, ``STLTEformer: Spatio-temporal long-term embedding transformer for traffic flow prediction,'' \emph{IEEE Transactions on Computational Social Systems}, 2025.
+
+\bibitem{mdgrtn}
+Y. Bao, Q. Shen, Y. Cao, Y. Hou, W. Lu, and Q. Shi, ``Multi-period diffusion generative graph recurrent transformer network for traffic flow prediction in vehicular networks,'' \emph{IEEE Transactions on Vehicular Technology}, 2024.
+
+\bibitem{mcstmamba}
+M. Hamad, M. Mabrok, and N. Zorba, ``MCST-Mamba: Multivariate Mamba-based model for traffic prediction,'' \emph{arXiv preprint arXiv:2507.03927}, 2025.
+
+\bibitem{dstgamamba}
+L. Chen and Q. Wu, ``DSTGA-Mamba: A disentangled spatio-temporal graph attention Mamba model for traffic flow prediction,'' \emph{Scientific Reports}, vol.~16, Art.~2243, 2026, doi: 10.1038/s41598-025-31990-3.
+
+\bibitem{wu2020connecting}
+Z. Wu, S. Pan, G. Long, J. Jiang, X. Chang, and C. Zhang, ``Connecting the dots: Multivariate time series forecasting with graph neural networks,'' in \emph{Proceedings of the 26th ACM SIGKDD International Conference on Knowledge Discovery \& Data Mining}, 2020, pp.~753--763.
+
+\bibitem{ali2022exploiting}
+A. Ali, Y. Zhu, and M. Zakarya, ``Exploiting dynamic spatio-temporal graph convolutional neural networks for citywide traffic flows prediction,'' \emph{Neural Networks}, vol.~145, pp.~233--247, 2022.
+
+\bibitem{jin2022automated}
+G. Jin, F. Li, J. Zhang, M. Wang, and J. Huang, ``Automated dilated spatio-temporal synchronous graph modeling for traffic prediction,'' \emph{IEEE Transactions on Intelligent Transportation Systems}, vol.~24, no.~8, pp.~8820--8830, 2022.
+
+\bibitem{li2022automated}
+F. Li, H. Yan, G. Jin, Y. Liu, Y. Li, and D. Jin, ``Automated spatio-temporal synchronous modeling with multiple graphs for traffic prediction,'' in \emph{Proceedings of the 31st ACM International Conference on Information \& Knowledge Management}, 2022, pp.~1084--1093.
+
+\bibitem{hippo}
+A. Gu, T. Dao, S. Ermon, A. Rudra, and C. R\'{e}, ``HiPPO: Recurrent memory with optimal polynomial projections,'' \emph{Advances in Neural Information Processing Systems}, vol.~33, pp.~1474--1487, 2020.
+
+\bibitem{song2020spatial}
+C. Song, Y. Lin, S. Guo, and H. Wan, ``Spatial-temporal synchronous graph convolutional networks: A new framework for spatial-temporal network data forecasting,'' in \emph{Proceedings of the AAAI Conference on Artificial Intelligence}, vol.~34, no.~01, 2020, pp.~914--921.
+
+\bibitem{cui2021historical}
+Y. Cui, J. Xie, and K. Zheng, ``Historical inertia: A neglected but powerful baseline for long sequence time-series forecasting,'' in \emph{Proceedings of the 30th ACM International Conference on Information \& Knowledge Management}, 2021, pp.~2965--2969.
+
+\bibitem{shang2021discrete}
+C. Shang, J. Chen, and J. Bi, ``Discrete graph structure learning for forecasting multiple time series,'' \emph{arXiv preprint arXiv:2101.06861}, 2021.
+
+\bibitem{deng2021st}
+J. Deng, X. Chen, R. Jiang, X. Song, and I. W. Tsang, ``St-norm: Spatial and temporal normalization for multi-variate time series forecasting,'' in \emph{Proceedings of the 27th ACM SIGKDD Conference on Knowledge Discovery \& Data Mining}, 2021, pp.~269--278.
+
+\bibitem{zheng2020gman}
+C. Zheng, X. Fan, C. Wang, and J. Qi, ``Gman: A graph multi-attention network for traffic prediction,'' in \emph{Proceedings of the AAAI Conference on Artificial Intelligence}, vol.~34, no.~01, 2020, pp.~1234--1241.
+
+\bibitem{shao2022spatial}
+Z. Shao, Z. Zhang, F. Wang, W. Wei, and Y. Xu, ``Spatial-temporal identity: A simple yet effective baseline for multivariate time series forecasting,'' in \emph{Proceedings of the 31st ACM International Conference on Information \& Knowledge Management}, 2022, pp.~4454--4458.
+
+\bibitem{loshchilov2019adamw}
+I. Loshchilov and F. Hutter, ``Decoupled weight decay regularization,'' in \emph{International Conference on Learning Representations (ICLR)}, 2019.
+
+\bibitem{loshchilov2017sgdr}
+I. Loshchilov and F. Hutter, ``SGDR: Stochastic gradient descent with warm restarts,'' in \emph{International Conference on Learning Representations (ICLR)}, 2017.
+
+\bibitem{vandermaaten2008tsne}
+L. van der Maaten and G. Hinton, ``Visualizing data using t-SNE,'' \emph{Journal of Machine Learning Research}, vol.~9, pp.~2579--2605, 2008.
+
+\bibitem{williams2003modeling}
+B. M. Williams and L. A. Hoel, ``Modeling and forecasting vehicular traffic flow as a seasonal ARIMA process: Theoretical basis and empirical results,'' \emph{Journal of Transportation Engineering}, vol.~129, no.~6, pp.~664--672, 2003.
+
+\bibitem{lighthill1955}
+M. J. Lighthill and G. B. Whitham, ``On kinematic waves {II}. A theory of traffic flow on long crowded roads,'' \emph{Proceedings of the Royal Society of London. Series A}, vol.~229, no.~1178, pp.~317--345, 1955.
+
+\bibitem{richards1956}
+P. I. Richards, ``Shock waves on the highway,'' \emph{Operations Research}, vol.~4, no.~1, pp.~42--51, 1956.
+
+\bibitem{vlahogianni2014short}
+\change{E. I. Vlahogianni, M. G. Karlaftis, and J. C. Golias, ``Short-term traffic forecasting: Where we are and where we're going,'' \emph{Transportation Research Part C: Emerging Technologies}, vol.~43, pp.~3--19, 2014.}
+
+\bibitem{chen2001pems}
+\change{C. Chen, K. Petty, A. Skabardonis, P. Varaiya, and Z. Jia, ``Freeway performance measurement system: Mining loop detector data,'' \emph{Transportation Research Record}, vol.~1748, pp.~96--102, 2001.}
+
+\end{thebibliography}
+
+\begin{IEEEbiography}[{\includegraphics[width=1.3in,height=1.3in,clip,keepaspectratio]{Piyush.jpg}}]{Piyush}
+is a final-year B.Tech. student in the Department of Computer Science and Engineering at the National Institute of Technology Delhi, India. His research interests include spatio-temporal deep learning, graph neural networks, and traffic flow prediction on benchmark datasets.
+\end{IEEEbiography}
+
+\begin{IEEEbiography}[{\includegraphics[width=1.3in,height=1.3in,clip,keepaspectratio]{nisha1.jpeg}}]{Dr. Nisha Singh Chauhan}
+received her M.Tech. degree in Computer Science and Engineering from the Indian Institute of Technology Patna and her Ph.D. degree from the Indian Institute of Technology Roorkee, India. She is currently working as an Assistant Professor at the National Institute of Technology Delhi. Her research interests include applied deep learning and Intelligent Transportation Systems (ITS).
+\end{IEEEbiography}
+
+\end{document}
